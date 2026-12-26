@@ -1,0 +1,2025 @@
+<?xml version="1.0" encoding="UTF-8" ?><prob xmlns="urn:TI.Problem" ver="1.0" pbname=""><sym></sym><card clay="0" h1="10000" h2="10000" w1="10000" w2="10000"><isDummyCard>0</isDummyCard><flag>0</flag><wdgt xmlns:sc="urn:TI.ScriptApp" type="TI.ScriptApp" ver="1.0"><sc:mFlags>0</sc:mFlags><sc:value>0</sc:value><sc:cry>0</sc:cry><sc:legal>none</sc:legal><sc:schk>false</sc:schk><sc:guid>00000000000000000000000000000000</sc:guid><sc:md><sc:mde name="_VER" prop="134217728">1:1</sc:mde><sc:mde name="TARAL" prop="134217728">2:0</sc:mde></sc:md><sc:script version="33554951" id="0"><![CDATA[platform.apiLevel = '2.0'
+local kit = (function()
+-- kit.lua: shared pieces for CalcPlex's TI-Nspire math programs.
+--
+-- Plain Lua 5.1, which is what the Nspire runs: no goto, no //, no \x or \u
+-- escapes, unpack not table.unpack. No math.eval anywhere, so a program built
+-- on this behaves the same on CAS and non-CAS units.
+--
+-- tools/nspire/build_lua.py puts `platform.apiLevel = '2.0'` first, wraps this
+-- file in a function and appends the program, so a program sees exactly one
+-- local table, `kit`, and creates no globals. Host tests load it the same way
+-- (lib/host.lua).
+--
+-- Text conventions, measured on the emulated CX (OS 4.5.5.79):
+--   kit.NEG (U+2212) draws as TI's raised negative sign, the glyph the OS
+--   itself uses for a negative number, so negatives use it ("−3/4").
+--   The ASCII hyphen draws as a full-width minus, so binary minus uses it
+--   ("1 - √2"). kit.EE (U+F000) draws as TI's small E for powers of ten.
+--
+-- Number quirks of the OS's Lua, same units (README.md has the details):
+--   math.fmod is wrong above 2^31 (use % or kit.mod); %.0f is wrong past
+--   the 15th digit (use kit.digits); math.sqrt is often 1 ulp low, perfect
+--   squares included (round it and check r * r == n, as kit.sqrtparts does);
+--   %.10g mis-rounds near a decimal tie, so kit.dec's last digit can differ
+--   from LuaJIT's and must never be compared or decided on; math.huge is the
+--   largest double, not infinity, and tonumber("1e400") gives that too, so
+--   test for overflow with kit.finite, never against math.huge.
+
+local kit = {}
+
+kit.NEG = "\226\136\146"        -- U+2212, TI's negative sign
+kit.EE = "\239\128\128"         -- U+F000, what the EE key types
+kit.SQRT = "\226\136\154"       -- √
+kit.APPROX = "\226\137\136"     -- ≈
+kit.TYPO = "Couldn't read that; check it for a typo."
+kit.debug = false               -- true: show the Lua error under the sentence
+
+local NEG, EE, SQRT = kit.NEG, kit.EE, kit.SQRT
+local NBSP = "\194\160"          -- keeps words together when results wrap
+local UTF8 = "[%z\1-\127\194-\244][\128-\191]*"
+local floor, abs = math.floor, math.abs
+local MAX = 2 ^ 53              -- doubles hold every whole number up to here
+kit.MAX = MAX
+-- The largest double. On the Nspire math.huge is this, not infinity, and
+-- tonumber gives ±this for an overflow ("1e400"); arithmetic that overflows
+-- still gives infinity (which %.10g prints as 9e999 on the CX, ∞ on the CAS).
+-- kit.finite(x) is false for ±infinity, NaN and ±HUGE itself (an overflowed
+-- tonumber), the same on both units and on LuaJIT.
+-- Worked out, not written as 1.797...E308: the Nspire reads a number in E
+-- form past 1E307 as this and below 1E−307 as 0 (digits written out read
+-- right), so a literal near either end is only right by luck there.
+local HUGE = (2 - 2 ^ -52) * 2 ^ 1023
+kit.HUGE = HUGE
+function kit.finite(x) return abs(x) < HUGE end
+
+-- Errors ---------------------------------------------------------------------
+-- kit.fail(msg) stops a compute with one plain sentence for the student.
+-- kit.TOOBIG is raised when an exact step would pass 2^53; catch it with
+-- pcall to fall back to a decimal.
+
+local Fail = {}
+function kit.fail(msg) error(setmetatable({msg = msg}, Fail), 0) end
+function kit.isfail(e) return getmetatable(e) == Fail end
+kit.TOOBIG = setmetatable({msg = "That number is too big to work out exactly."}, Fail)
+local inexact = false           -- inside kit.approximately or kit.withbig
+local shadow = false            -- inside kit.withbig: rationals carry .x
+local function toobig() if not inexact then error(kit.TOOBIG, 0) end end
+
+-- f(...) with nothing too big: past 2^53 every step just rounds, as plain
+-- doubles do (a whole number stays whole). For a decimal answer when even
+-- reading the input passes 2^53, as (100000000x + 1)^2 does; nothing from it
+-- is exact, so show none of it as exact.
+local function done(ok, ...)
+  inexact, shadow = false, false
+  if not ok then error((...), 0) end
+  return ...
+end
+function kit.approximately(f, ...)
+  inexact = true
+  return done(pcall(f, ...))
+end
+
+-- kit.approximately, and every rational made inside it also carries q.x, its
+-- exact value as a big fraction (below), however large: what was typed, not
+-- the rounded n/d. For deciding exactly and for decimals with no rounding on
+-- the way, when even reading the input passes 2^53. Each step is big-number
+-- work, so only for short inputs (Conics, degree 2).
+function kit.withbig(f, ...)
+  inexact, shadow = true, true
+  return done(pcall(f, ...))
+end
+
+-- Whole numbers --------------------------------------------------------------
+
+local function whole(x) return x == floor(x) and abs(x) < HUGE end
+kit.whole = whole
+
+-- A result of 2^53 itself is turned away too: 2^53 + 1 rounds to it, so
+-- 3·3002399751580331 would otherwise pass as 9007199254740992.
+local function mul(a, b)
+  local p = a * b
+  -- times ±1 is exact even past 2^53 (15471437454950400/1 is a typed number)
+  if abs(p) >= MAX and abs(a) ~= 1 and abs(b) ~= 1 then toobig() end
+  return p
+end
+local function add(a, b)
+  local s = a + b
+  if abs(s) >= MAX then toobig() end
+  return s
+end
+kit.mul, kit.add = mul, add
+
+-- Never math.fmod: on the Nspire (CX and CX CAS, OS 4.5.5.79, measured
+-- 2026-10-02) it often returns b instead of 0 for an exact multiple above
+-- 2^31, so fmod(2^32 + 5, 3) is 3. Lua's % is right there for a < 2^52 (a/b
+-- can't round up to the next whole number below that). gcd is the binary
+-- one: halving and subtracting whole numbers never rounds.
+function kit.gcd(a, b)
+  a, b = abs(a), abs(b)
+  if a == 0 or b == 0 then return a + b end
+  local shift = 1
+  while a % 2 == 0 and b % 2 == 0 do a, b, shift = a / 2, b / 2, shift * 2 end
+  while a % 2 == 0 do a = a / 2 end
+  while b ~= 0 do
+    while b % 2 == 0 do b = b / 2 end
+    if a > b then a, b = b, a end
+    b = b - a
+  end
+  return a * shift
+end
+
+-- n mod p for a whole n >= 0 up to 2^54 and a whole p from 1 to 2^25: split
+-- n at 2^26 so every % works on a number below 2^52.
+local SPLIT = 2 ^ 26
+function kit.mod(n, p)
+  local hi = floor(n / SPLIT)
+  return ((hi % p) * SPLIT + (n - hi * SPLIT)) % p
+end
+function kit.lcm(a, b)
+  if a == 0 or b == 0 then return 0 end
+  return mul(abs(a) / kit.gcd(a, b), abs(b))
+end
+
+-- Digits of a whole number, never in E notation. The Nspire's %.0f gets
+-- digits past about the 15th wrong (9007199254740881 prints as ...880), so
+-- print 8 digits at a time.
+local function digits(n)
+  n = abs(n)
+  if not (n < 1e300) then return string.format("%.0f", n) end
+  local s = ""
+  while n >= 1e8 do
+    local hi = floor(n / 1e8)
+    local lo = n - hi * 1e8              -- hi * 1e8 = hi * 390625 * 2^8, exact
+    if lo < 0 then hi, lo = hi - 1, lo + 1e8 elseif lo >= 1e8 then hi, lo = hi + 1, lo - 1e8 end
+    local t = string.format("%.0f", lo)
+    s = string.rep("0", 8 - #t) .. t .. s
+    n = hi
+  end
+  return string.format("%.0f", n) .. s
+end
+kit.digits = digits
+
+-- Big whole numbers ------------------------------------------------------------
+-- For a sum whose exact value passes 2^53 on the way to an answer that doesn't:
+-- b² − 4ac with a 9-digit b, where b² alone is past 2^53 and D is 4. A big
+-- number is {s = -1, 0 or 1, then base-2^24 digits, lowest first}. Cutting a
+-- whole double at a power of 2 is exact at any size, and every step below
+-- stays at or under 2^53, so nothing rounds.
+
+local LIMB = 2 ^ 24
+
+local function btrim(x)
+  while #x > 0 and x[#x] == 0 do x[#x] = nil end
+  if #x == 0 then x.s = 0 end
+  return x
+end
+
+-- From a whole number of any size a double holds.
+function kit.big(n)
+  if not whole(n) then error("kit.big takes a whole number", 2) end
+  local x = {s = n < 0 and -1 or 1}
+  n = abs(n)
+  while n > 0 do
+    local hi = floor(n / LIMB)
+    x[#x + 1] = n - hi * LIMB
+    n = hi
+  end
+  return btrim(x)
+end
+
+function kit.bmul(x, y)
+  local r = {s = x.s * y.s}
+  for i = 1, #x + #y do r[i] = 0 end
+  for i = 1, #x do
+    local carry = 0
+    for j = 1, #y do
+      local t = r[i + j - 1] + x[i] * y[j] + carry   -- below 2^49
+      carry = floor(t / LIMB)
+      r[i + j - 1] = t - carry * LIMB
+    end
+    r[i + #y] = carry
+  end
+  return btrim(r)
+end
+
+local function bcmp(x, y)  -- compares sizes, ignoring signs: -1, 0 or 1
+  if #x ~= #y then return #x < #y and -1 or 1 end
+  for i = #x, 1, -1 do
+    if x[i] ~= y[i] then return x[i] < y[i] and -1 or 1 end
+  end
+  return 0
+end
+
+function kit.badd(x, y)
+  if x.s == 0 then return y end
+  if y.s == 0 then return x end
+  local r, carry = {}, 0
+  if x.s == y.s then
+    r.s = x.s
+    for i = 1, math.max(#x, #y) do
+      local t = (x[i] or 0) + (y[i] or 0) + carry
+      carry = t >= LIMB and 1 or 0
+      r[i] = t - carry * LIMB
+    end
+    r[#r + 1] = carry
+  else
+    local c = bcmp(x, y)
+    if c == 0 then return {s = 0} end
+    if c < 0 then x, y = y, x end        -- the larger size first; it keeps its sign
+    r.s = x.s
+    for i = 1, #x do
+      local t = x[i] - (y[i] or 0) - carry
+      carry = t < 0 and 1 or 0
+      r[i] = t + carry * LIMB
+    end
+  end
+  return btrim(r)
+end
+
+function kit.bneg(x)
+  local r = {s = -x.s}
+  for i = 1, #x do r[i] = x[i] end
+  return r
+end
+function kit.bsub(x, y) return kit.badd(x, kit.bneg(y)) end
+
+-- |x| as m·2^e, m a double below 2^96 and e a whole number: the top four
+-- digits, so m is good to about 2^-70 even where x itself is far past what a
+-- double holds (10^400). x = 0 gives 0, 0.
+function kit.bfrexp(x)
+  local n, m = #x, 0
+  for i = n, math.max(1, n - 3), -1 do m = m * LIMB + x[i] end
+  return m, 24 * math.max(0, n - 4)
+end
+
+-- x·m + a for a big x >= 0 and whole m, a from 0 to 2^24 - 1, in place.
+local function bscale(x, m, a)
+  local carry = a
+  for i = 1, #x do
+    local t = x[i] * m + carry             -- below 2^48 + 2^24
+    carry = floor(t / LIMB)
+    x[i] = t - carry * LIMB
+  end
+  while carry > 0 do
+    local hi = floor(carry / LIMB)
+    x[#x + 1] = carry - hi * LIMB
+    carry = hi
+  end
+  x.s = 1
+  return btrim(x)
+end
+
+-- A string of digits (any length, "" is 0) times 10^shift (shift >= 0) as a
+-- big number, 7 digits at a time.
+local function bdigits(ds, shift)
+  local x = {s = 0}
+  for i = 1, #ds, 7 do
+    local chunk = ds:sub(i, i + 6)
+    local p = 1
+    for _ = 1, #chunk do p = p * 10 end
+    x = bscale(x, p, tonumber(chunk))
+  end
+  while shift > 0 do
+    local k = math.min(shift, 7)
+    local p = 1
+    for _ = 1, k do p = p * 10 end
+    x = bscale(x, p, 0)
+    shift = shift - k
+  end
+  return x
+end
+
+-- The nearest double (a few units in the last place off when past 2^53).
+function kit.bnum(x)
+  local n = 0
+  for i = #x, 1, -1 do n = n * LIMB + x[i] end
+  return x.s < 0 and -n or n
+end
+
+-- x divided by a whole f from 1 to 2^53: the quotient (x's sign) and the
+-- remainder of |x| (>= 0). One bit at a time, so that 2r + bit, which can
+-- pass 2^53, is only ever compared, as r + bit >= f - r.
+function kit.bdivmod(x, f)
+  if not (whole(f) and f >= 1 and f <= MAX) then error("kit.bdivmod takes 1 to 2^53", 2) end
+  local q, r = {s = x.s}, 0
+  for i = #x, 1, -1 do
+    local d, qd, p = x[i], 0, LIMB
+    for _ = 1, 24 do
+      p = p / 2
+      local b = 0
+      if d >= p then d, b = d - p, 1 end
+      local t = f - r
+      if r + b >= t then r, qd = r + b - t, qd + p else r = r + r + b end
+    end
+    q[i] = qd
+  end
+  return btrim(q), r
+end
+
+-- n / (f1·f2·...) in lowest terms, for a big n and whole factors f, as a
+-- rational (below); kit.TOOBIG when that still passes 2^53. Each factor is
+-- cancelled against n in turn, which leaves the fraction fully reduced.
+function kit.bigq(n, factors)
+  local den = 1
+  for _, f in ipairs(factors) do
+    if f > MAX then error(kit.TOOBIG, 0) end
+    local _, r = kit.bdivmod(n, f)
+    local g = kit.gcd(r, f)
+    if g > 1 then n = kit.bdivmod(n, g) end
+    den = den * (f / g)                    -- 2^53 + 1 would round to 2^53, so >=
+    if den >= MAX then error(kit.TOOBIG, 0) end
+  end
+  -- 2^53 is 32 in the third digit
+  if #n > 3 or (#n == 3 and (n[3] > 32 or (n[3] == 32 and n[2] + n[1] > 0))) then
+    error(kit.TOOBIG, 0)
+  end
+  return kit.Q(kit.bnum(n), den)
+end
+
+-- Big fractions: {n = big, d = big > 0}, not reduced, exact at any size.
+-- kit.bq(q) is q's exact value (q.x inside kit.withbig, else from n/d);
+-- kit.bqnum(a) the double nearest it to an ulp or two (±infinity or 0 past
+-- what one holds).
+function kit.bq(q) return q.x or {n = kit.big(q.n), d = kit.big(q.d)} end
+function kit.bqneg(a) return {n = kit.bneg(a.n), d = a.d} end
+function kit.bqadd(a, b)
+  return {n = kit.badd(kit.bmul(a.n, b.d), kit.bmul(b.n, a.d)), d = kit.bmul(a.d, b.d)}
+end
+function kit.bqsub(a, b) return kit.bqadd(a, kit.bqneg(b)) end
+function kit.bqmul(a, b) return {n = kit.bmul(a.n, b.n), d = kit.bmul(a.d, b.d)} end
+function kit.bqdiv(a, b)
+  if b.n.s == 0 then kit.fail("That divides by 0.") end
+  local n, d = kit.bmul(a.n, b.d), kit.bmul(a.d, b.n)
+  if d.s < 0 then n, d = kit.bneg(n), kit.bneg(d) end
+  return {n = n, d = d}
+end
+-- |n| = mn·2^en and d = md·2^ed (kit.bfrexp), so the value is mn/md, one
+-- rounding, times a power of 2 taken in steps a double holds.
+function kit.bqnum(a)
+  if a.n.s == 0 then return 0 end
+  local mn, en = kit.bfrexp(a.n)
+  local md, ed = kit.bfrexp(a.d)
+  local x, e = mn / md, en - ed
+  while e > 0 and x < HUGE do
+    local k = math.min(e, 500)
+    x, e = x * 2 ^ k, e - k
+  end
+  while e < 0 and x > 0 do
+    local k = math.min(-e, 500)
+    x, e = x / 2 ^ k, e + k
+  end
+  return a.n.s * x
+end
+
+-- Rationals: {n = numerator, d = denominator}, d > 0, lowest terms ------------
+
+local function Q(n, d)
+  d = d or 1
+  if not (whole(n) and whole(d)) then error("kit.Q takes whole numbers", 2) end
+  if d == 0 then kit.fail("The denominator can't be 0.") end
+  if d < 0 then n, d = -n, -d end
+  local g = kit.gcd(n, d)
+  if g > 1 then n, d = n / g, d / g end
+  if n == 0 then n, d = 0, 1 end  -- no negative zero
+  return {n = n, d = d}
+end
+kit.Q = Q
+
+-- Inside kit.withbig, r (= a op b) also gets the exact value op(a.x, b.x).
+local function shade(r, op, a, b)
+  if shadow then r.x = op(kit.bq(a), b and kit.bq(b)) end
+  return r
+end
+function kit.qneg(a) return shade(Q(-a.n, a.d), kit.bqneg, a) end
+function kit.qadd(a, b)
+  local g = kit.gcd(a.d, b.d)
+  return shade(Q(add(mul(a.n, b.d / g), mul(b.n, a.d / g)), mul(a.d, b.d / g)), kit.bqadd, a, b)
+end
+function kit.qsub(a, b) return kit.qadd(a, kit.qneg(b)) end
+function kit.qmul(a, b)
+  local g1, g2 = kit.gcd(a.n, b.d), kit.gcd(b.n, a.d)
+  return shade(Q(mul(a.n / g1, b.n / g2), mul(a.d / g2, b.d / g1)), kit.bqmul, a, b)
+end
+function kit.qdiv(a, b)
+  if (b.x and b.x.n.s or b.n) == 0 then kit.fail("That divides by 0.") end
+  if b.n == 0 then return shade(Q(0), kit.bqdiv, a, b) end   -- rounded to 0, kit.withbig
+  return shade(kit.qmul(a, Q(b.d, b.n)), kit.bqdiv, a, b)
+end
+function kit.qpow(a, k)  -- k a whole number, may be negative
+  local r = Q(1)
+  for _ = 1, abs(k) do r = kit.qmul(r, a) end
+  if k < 0 then r = kit.qdiv(Q(1), r) end
+  return r
+end
+function kit.qcmp(a, b)  -- -1, 0 or 1, exactly at any size
+  local x, y = a.n * b.d, b.n * a.d
+  -- a product past 2^53 has rounded (to 2^53 at the least), so it is redone
+  -- as big numbers: 2/3 against 3333333333333333/5000000000000000 is 1
+  if abs(x) >= MAX or abs(y) >= MAX then
+    return kit.bsub(kit.bmul(kit.big(a.n), kit.big(b.d)), kit.bmul(kit.big(b.n), kit.big(a.d))).s
+  end
+  return x < y and -1 or (x > y and 1 or 0)
+end
+function kit.qnum(a) return a.n / a.d end
+
+-- "3", "−3", "7/12", "−7/12"
+function kit.qstr(a)
+  local s = digits(a.n)
+  if a.d ~= 1 then s = s .. "/" .. digits(a.d) end
+  return (a.n < 0 and NEG or "") .. s
+end
+
+-- A number typed in a field: "3", "-0.25", ".5", "1.5E3" (EE key or E),
+-- "2/3", "1.5/-4". Returns a rational, nil for an empty field, or fails with a
+-- sentence. `what` names the field in that sentence ("Side a").
+
+-- A whole number written out in digits; past 2^53 accept only digits a double
+-- holds exactly (15471437454950400 yes, 9007199254740993 no).
+local function exact(ds)
+  local n = tonumber(ds)
+  if #ds > 15 and digits(n) ~= ds then toobig() end
+  return n
+end
+
+-- The value is ds·10^shift. Both parts are written out as digit strings
+-- before they become numbers, so 1E16 reads exactly like 10000000000000000
+-- and 1E-16 like 0.0000000000000001.
+-- "-1.50E3" -> "-", "15", 2 (the value is ds·10^shift; ds "" is 0), or nil.
+local function scan(s)
+  s = s:gsub(EE, "E")
+  local m, e = s:match("^(.-)[Ee]([%-+]?%d+)$")
+  m = m or s
+  local sign, ip, fp = m:match("^([%-+]?)(%d*)%.?(%d*)$")
+  if not sign or (ip == "" and fp == "") then return nil end
+  fp = fp:gsub("0+$", "")
+  local ds = (ip .. fp):gsub("^0+", "")
+  return sign, ds, tonumber(e or 0) - #fp
+end
+
+-- An exponent past 400 raises kit.TOOBIG even inside kit.approximately:
+-- 1E99999999 would otherwise build a 100 MB string of zeros first.
+local function decimal(s)
+  local sign, ds, shift = scan(s)
+  if not sign then return nil end
+  if ds == "" then return Q(0) end
+  if abs(shift) > 400 then error(kit.TOOBIG, 0) end
+  local n, d = ds, "1"
+  if shift > 0 then n = ds .. string.rep("0", shift) else d = d .. string.rep("0", -shift) end
+  local q = Q(exact(n) * (sign == "-" and -1 or 1), exact(d))
+  if shadow then
+    local bn = bdigits(ds, math.max(shift, 0))
+    if sign == "-" then bn.s = -bn.s end
+    q.x = {n = bn, d = bdigits("1", math.max(-shift, 0))}
+  end
+  return q
+end
+
+function kit.number(text, what)
+  local s = (text or ""):gsub(NEG, "-"):gsub("%s", "")
+  if s == "" then return nil end
+  local bad = what and ("Couldn't read " .. what .. "; check it for a typo.") or kit.TYPO
+  local top, bottom = s:match("^([^/]*)/([^/]*)$")
+  if not top then
+    return decimal(s) or kit.fail(bad)
+  end
+  local a, b = decimal(top), decimal(bottom)
+  if not a or not b then kit.fail(bad) end
+  if b.n == 0 then kit.fail("The denominator can't be 0.") end
+  return kit.qdiv(a, b)
+end
+
+-- A number typed in a field as an exact fraction of two big numbers, n
+-- (signed) over d (> 0), however many digits it has: for deciding something
+-- exactly when kit.number raises kit.TOOBIG (0.30000000000000001 is not
+-- 0.3). Not reduced. Same sentences as kit.number; an exponent past 400
+-- raises kit.TOOBIG. Returns nil for an empty field.
+function kit.bignumber(text, what)
+  local s = (text or ""):gsub(NEG, "-"):gsub("%s", "")
+  if s == "" then return nil end
+  local bad = what and ("Couldn't read " .. what .. "; check it for a typo.") or kit.TYPO
+  local function part(t)
+    local sign, ds, shift = scan(t)
+    if not sign then kit.fail(bad) end
+    if ds ~= "" and abs(shift) > 400 then error(kit.TOOBIG, 0) end
+    local n = bdigits(ds, math.max(shift, 0))
+    if sign == "-" then n.s = -n.s end
+    return n, bdigits("1", math.max(-shift, 0))
+  end
+  local top, bottom = s:match("^([^/]*)/([^/]*)$")
+  local n, d = part(top or s)
+  if top then
+    local bn, bd = part(bottom)
+    if bn.s == 0 then kit.fail("The denominator can't be 0.") end
+    n, d = kit.bmul(n, bd), kit.bmul(d, bn)
+    if d.s < 0 then n, d = kit.bneg(n), kit.bneg(d) end
+  end
+  return n, d
+end
+
+-- A whole number typed in a field (or nil for an empty field).
+function kit.integer(text, what)
+  local q = kit.number(text, what)
+  if q and q.d ~= 1 then kit.fail((what or "That") .. " has to be a whole number.") end
+  return q and q.n
+end
+
+-- Square roots ---------------------------------------------------------------
+
+-- n = k*k*m with m squarefree, for a whole n >= 0. Trial division up to the
+-- cube root of what is left; the leftover then has at most two prime factors,
+-- so it is a prime, a product of two primes, or a perfect square.
+function kit.sqrtparts(n)
+  if n == 0 then return 0, 1 end
+  local k, m = 1, 1
+  local hi, lo                    -- n = hi·2^26 + lo, as in kit.mod (inlined: speed)
+  local function cut() hi = floor(n / SPLIT); lo = n - hi * SPLIT end
+  local function take(p)
+    local e = 0
+    while ((hi % p) * SPLIT + lo) % p == 0 do n = n / p; cut(); e = e + 1 end
+    for _ = 1, floor(e / 2) do k = k * p end
+    if e % 2 == 1 then m = m * p end
+  end
+  cut(); take(2); take(3)
+  local p = 5
+  while p * p * p <= n do
+    if ((hi % p) * SPLIT + lo) % p == 0 then take(p) end
+    local q = p + 2
+    if ((hi % q) * SPLIT + lo) % q == 0 then take(q) end
+    p = p + 6
+  end
+  if n > 1 then
+    local r = floor(math.sqrt(n) + 0.5)
+    if r * r == n then k = k * r else m = m * n end
+  end
+  return k, m
+end
+
+-- √q for a rational q: returns c, m, imag with √q = c·√m (times i when q < 0),
+-- c a rational >= 0 and m a squarefree whole number. Rationalized:
+-- √(98/3) = (7/3)√6.
+function kit.qsqrt(q)
+  local ka, ma = kit.sqrtparts(abs(q.n))
+  local kb, mb = kit.sqrtparts(q.d)
+  return Q(ka, mul(kb, mb)), mul(ma, mb), q.n < 0
+end
+
+local function core(m, imag)  -- "i√3", "√3", "i", ""
+  return (imag and "i" or "") .. (m ~= 1 and (SQRT .. digits(m)) or "")
+end
+
+-- c·√m (times i): "14√6/3", "√2/3", "−6√2", "2i√3", "i", "64".
+function kit.radical(c, m, imag)
+  if c.n == 0 then return "0" end
+  local r = core(m, imag)
+  if r == "" then return kit.qstr(c) end
+  local s = (abs(c.n) == 1 and "" or digits(c.n)) .. r
+  if c.d ~= 1 then s = s .. "/" .. digits(c.d) end
+  return (c.n < 0 and NEG or "") .. s
+end
+
+-- a + b·√m (times i), over one denominator: "(3 + √17)/4", "1 - √2",
+-- "−1 + i√3", "2i√3"; with m = 1 and imag: "−3/2 + (3/2)i", "−1 - 2i".
+function kit.surd(a, b, m, imag)
+  if b.n == 0 then return kit.qstr(a) end
+  if a.n == 0 then return kit.radical(b, m, imag) end
+  if m == 1 and not imag then return kit.qstr(kit.qadd(a, b)) end
+  local op = b.n < 0 and " - " or " + "
+  if m == 1 then
+    local bb = Q(abs(b.n), b.d)
+    local bs = (bb.d ~= 1 and "(" .. kit.qstr(bb) .. ")") or (bb.n ~= 1 and digits(bb.n)) or ""
+    return kit.qstr(a) .. op .. bs .. "i"
+  end
+  local L = kit.lcm(a.d, b.d)
+  local A, B = mul(a.n, L / a.d), mul(b.n, L / b.d)
+  local s = (A < 0 and NEG or "") .. digits(A) .. op .. (abs(B) == 1 and "" or digits(B)) .. core(m, imag)
+  if L ~= 1 then s = "(" .. s .. ")/" .. digits(L) end
+  return s
+end
+
+-- Decimals -------------------------------------------------------------------
+
+-- 10 significant digits (or `digits`, 1 to 10), trailing zeros trimmed,
+-- TI's negative sign and small E.
+function kit.dec(x, digits)
+  if x ~= x then return "undefined" end
+  if not (abs(x) < HUGE) then return "too large" end
+  if x == 0 then return "0" end
+  local s = string.format("%." .. (digits or 10) .. "g", x)
+  local m, e = s:match("^(.-)e([%-+]%d+)$")
+  if m then
+    e = tonumber(e)
+    s = m .. EE .. (e < 0 and NEG or "") .. abs(e)
+  end
+  return (s:gsub("^%-", NEG))
+end
+
+-- Keep s on one line when results wrap (its spaces become no-break spaces).
+function kit.keep(s) return (s:gsub(" ", NBSP)) end
+
+-- "exact ≈ decimal", or just the exact form when the decimal reads the same.
+-- x is a number, or a decimal already formatted (kit.cdec for complex).
+-- A long line breaks before the ≈, never inside either part.
+function kit.approx(exact, x)
+  local d = type(x) == "string" and x or kit.dec(x)
+  if d == exact then return kit.keep(exact) end
+  return kit.keep(exact) .. " " .. kit.keep(kit.APPROX .. " " .. d)
+end
+
+-- Decimal complex number: "−1 + 1.732050808i", "2i", "3".
+function kit.cdec(re, im)
+  if im == 0 then return kit.dec(re) end
+  local b = abs(im) == 1 and "" or kit.dec(abs(im))
+  if re == 0 then return (im < 0 and NEG or "") .. b .. "i" end
+  return kit.dec(re) .. (im < 0 and " - " or " + ") .. b .. "i"
+end
+
+-- Polynomials ----------------------------------------------------------------
+-- A polynomial in one or more letters with rational coefficients: a table from
+-- a monomial key ("" for the constant, "x2", "x1y1") to {c = rational,
+-- m = {x = 2, y = 1}}. Zero terms are left out, so {} is 0.
+
+local function mkey(m)
+  local names = {}
+  for v in pairs(m) do names[#names + 1] = v end
+  table.sort(names)
+  local s = ""
+  for _, v in ipairs(names) do s = s .. v .. m[v] end
+  return s
+end
+
+local function pput(p, m, c)  -- add c times the monomial m to p
+  local k = mkey(m)
+  local s = p[k] and kit.qadd(p[k].c, c) or c
+  -- (kit.withbig: a sum rounded to 0 that isn't 0 keeps its term)
+  if (s.x and s.x.n.s or s.n) == 0 then p[k] = nil else p[k] = {c = s, m = m} end
+end
+
+function kit.pconst(q)
+  local p = {}
+  if q.n ~= 0 then p[""] = {c = q, m = {}} end
+  return p
+end
+function kit.pvar(v) return {[v .. "1"] = {c = Q(1), m = {[v] = 1}}} end
+function kit.padd(a, b)
+  local r = {}
+  for _, t in pairs(a) do pput(r, t.m, t.c) end
+  for _, t in pairs(b) do pput(r, t.m, t.c) end
+  return r
+end
+function kit.pscale(a, q)
+  local r = {}
+  for _, t in pairs(a) do pput(r, t.m, kit.qmul(t.c, q)) end
+  return r
+end
+function kit.pneg(a) return kit.pscale(a, Q(-1)) end
+function kit.psub(a, b) return kit.padd(a, kit.pneg(b)) end
+-- No power past POWER_MAX in a product, and while kit.equation reads one, at
+-- most WORK term-by-term products in all: (a+b+c+d+e+f)^30 would otherwise
+-- run for minutes on the calculator before anything could say no.
+local POWER_MAX, WORK = 30, 10000
+local work                      -- products left, while kit.equation runs
+function kit.pmul(a, b)
+  local r = {}
+  for _, s in pairs(a) do
+    for _, t in pairs(b) do
+      if work then
+        work = work - 1
+        if work < 0 then kit.fail("That's too long to work out.") end
+      end
+      local m = {}
+      for v, e in pairs(s.m) do m[v] = e end
+      for v, e in pairs(t.m) do
+        m[v] = (m[v] or 0) + e
+        if m[v] > POWER_MAX then kit.fail("That power is too big to work out.") end
+      end
+      pput(r, m, kit.qmul(s.c, t.c))
+    end
+  end
+  return r
+end
+function kit.ppow(a, k)
+  local r = kit.pconst(Q(1))
+  for _ = 1, k do r = kit.pmul(r, a) end
+  return r
+end
+
+-- The coefficient of a monomial: kit.pcoef(p, {x = 2}); kit.pcoef(p) is the
+-- constant term.
+function kit.pcoef(p, m)
+  local t = p[mkey(m or {})]
+  return t and t.c or Q(0)
+end
+
+-- The highest power of letter v in p (0 for a constant or for 0).
+function kit.pdeg(p, v)
+  local d = 0
+  for _, t in pairs(p) do d = math.max(d, t.m[v] or 0) end
+  return d
+end
+
+-- p's value when it has no letters, else nil.
+function kit.pconstant(p)
+  for k in pairs(p) do if k ~= "" then return nil end end
+  return p[""] and p[""].c or Q(0)
+end
+
+-- Sorted list of the letters in p's terms.
+function kit.pletters(p)
+  local seen, out = {}, {}
+  for _, t in pairs(p) do
+    for v in pairs(t.m) do
+      if not seen[v] then seen[v] = true; out[#out + 1] = v end
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+-- A sum of terms for display: {{q, "x²"}, {q, "x"}, {q, ""}} -> "3x² - 2x - 8",
+-- "x² - (1/2)t", "−x + 4". Zero terms are skipped; all zero gives "0".
+-- decimal = true shows each coefficient with kit.dec ("1.5" .. EE .. "16x²"),
+-- for coefficients that are only approximate (kit.approximately).
+function kit.terms(list, decimal)
+  local s = ""
+  for _, t in ipairs(list) do
+    local q, x = t[1], t[2] or ""
+    if q.n ~= 0 then
+      local c
+      if decimal then
+        local m = kit.dec(abs(q.n / q.d))
+        c = (x ~= "" and m == "1") and x or m .. x
+      else
+        local a = Q(abs(q.n), q.d)
+        if x == "" then c = kit.qstr(a)
+        elseif a.n == 1 and a.d == 1 then c = x
+        elseif a.d == 1 then c = digits(a.n) .. x
+        else c = "(" .. kit.qstr(a) .. ")" .. x end
+      end
+      if s == "" then s = (q.n < 0 and NEG or "") .. c
+      else s = s .. (q.n < 0 and " - " or " + ") .. c end
+    end
+  end
+  return s == "" and "0" or s
+end
+
+-- Equations ------------------------------------------------------------------
+--
+-- kit.equation(text) reads an equation typed the way the question prints it:
+-- terms on either side of one "=", no "=" meaning "= 0", implicit
+-- multiplication (3t, 2(x-1)^2, x(x+1), (x+1)(x-1)), parentheses, whole-number
+-- powers (x^2, or the x² key's "^2"), division by numbers, and numbers as
+-- kit.number reads them (0.5, EE). Any letter is a variable; letters are
+-- lower-cased. Both sides are expanded exactly. Returns
+--   {poly = left minus right, left = ..., right = ... (0 with no "="),
+--    letters = sorted letters typed, lleft = ..., lright = ...,
+--    equals = true when an "=" was typed}
+-- or fails with one sentence. kit.equation(text, most, toomany) fails with
+-- the sentence toomany when more than `most` different letters are typed,
+-- before anything is expanded. kit.equation(text, most, toomany, check) also
+-- calls check(lleft, lright), the letters typed on each side, before
+-- anything is expanded; it may kit.fail.
+
+local BADPOWER = "Powers have to be whole numbers, like x^2."
+local PARENS = "The parentheses don't match."
+
+-- What the keypad can put in the field that these programs don't work with:
+-- π, √ and TI's e (from the π palette, ctrl+x² and e^x, which types "exp("),
+-- and the function keys. Each gets its own sentence, not the typo one.
+local ASDECIMAL = " isn't covered here; type the number as a decimal."
+local SYMBOLS = {{"\207\128", "\207\128"}, {SQRT, SQRT}, {"\239\128\191", "e"}}
+local WORDS = {pi = "\207\128", sqrt = SQRT, exp = "e"}
+local FUNCTIONS = {sin = true, cos = true, tan = true, csc = true, sec = true, cot = true,
+  ln = true, log = true, abs = true}
+local function covered(s)
+  for _, p in ipairs(SYMBOLS) do
+    if s:find(p[1], 1, true) then kit.fail(p[2] .. ASDECIMAL) end
+  end
+  for w in s:lower():gmatch("%a+") do
+    if WORDS[w] then kit.fail(WORDS[w] .. ASDECIMAL) end
+    if FUNCTIONS[w] then kit.fail(w .. " isn't covered here.") end
+  end
+end
+
+local function tokenize(s)
+  s = s:gsub(NEG, "-"):gsub("\194\183", "*"):gsub("\195\151", "*")
+       :gsub("\194\178", "^2"):gsub("\194\179", "^3"):gsub(NBSP, " ")
+  covered(s)
+  local toks, i = {}, 1
+  while i <= #s do
+    local c = s:sub(i, i)
+    if c == " " then
+      i = i + 1
+    elseif c:find("[%d%.]") then
+      local j = i
+      while j <= #s and s:sub(j, j):find("[%d%.]") do j = j + 1 end
+      if s:sub(j, j + #EE - 1) == EE then           -- 1.5E3, 2E-4
+        local k = j + #EE
+        if s:sub(k, k):find("[%-+]") then k = k + 1 end
+        local k0 = k
+        while k <= #s and s:sub(k, k):find("%d") do k = k + 1 end
+        if k == k0 then kit.fail(kit.TYPO) end
+        j = k
+      end
+      toks[#toks + 1] = {t = "num", v = kit.number(s:sub(i, j - 1))}
+      i = j
+    elseif c:find("^%a$") then
+      toks[#toks + 1] = {t = "var", v = c:lower()}
+      i = i + 1
+    elseif c:find("^[%+%-%*/%^%(%)=]$") then
+      toks[#toks + 1] = {t = c}
+      i = i + 1
+    else
+      kit.fail(kit.TYPO)
+    end
+  end
+  return toks
+end
+
+-- A set's keys as a sorted list.
+local function sorted(set)
+  local out = {}
+  for v in pairs(set) do out[#out + 1] = v end
+  table.sort(out)
+  return out
+end
+
+-- One side of the equation: tokens toks[i..j] -> polynomial, letters seen.
+local function side(toks, i, j)
+  if i > j then kit.fail(kit.TYPO) end
+  local pos, letters = i, {}
+  local function peek() if pos <= j then return toks[pos] end end
+  local function take() local t = peek(); pos = pos + 1; return t end
+  local expr, unary
+
+  local function atom()
+    local t = take()
+    if not t then kit.fail(kit.TYPO) end
+    if t.t == "num" then return kit.pconst(t.v), t end
+    if t.t == "var" then letters[t.v] = true; return kit.pvar(t.v), t end
+    if t.t == "(" then
+      local p = expr()
+      local close = take()
+      if not close or close.t ~= ")" then kit.fail(PARENS) end
+      return p, t
+    end
+    if t.t == ")" then kit.fail(PARENS) end
+    kit.fail(kit.TYPO)
+  end
+
+  local function power()
+    local base, t = atom()
+    local nxt = peek()
+    if nxt and nxt.t == "^" then
+      take()
+      local q = kit.pconstant(unary())
+      if not q or q.d ~= 1 or q.n < 0 then kit.fail(BADPOWER) end
+      if q.n > POWER_MAX then kit.fail("That power is too big to work out.") end
+      return kit.ppow(base, q.n)
+    end
+    if nxt and nxt.t == "num" then  -- "x2" for x^2, or "2 3"
+      kit.fail(t.t == "num" and kit.TYPO or "Put ^ before a power, like x^2.")
+    end
+    return base
+  end
+
+  function unary()
+    local t = peek()
+    if t and (t.t == "-" or t.t == "+") then
+      take()
+      local p = unary()
+      return t.t == "-" and kit.pneg(p) or p
+    end
+    return power()
+  end
+
+  local function divide(p, d)
+    local q = kit.pconstant(d)
+    if not q then
+      kit.fail("Dividing by " .. kit.pletters(d)[1] .. " isn't covered; multiply it out first.")
+    end
+    return kit.pscale(p, kit.qdiv(Q(1), q))
+  end
+
+  local function term()
+    local p = unary()
+    while true do
+      local t = peek()
+      if t and t.t == "*" then take(); p = kit.pmul(p, unary())
+      elseif t and t.t == "/" then take(); p = divide(p, unary())
+      elseif t and (t.t == "var" or t.t == "(") then p = kit.pmul(p, power())
+      else return p end
+    end
+  end
+
+  function expr()
+    local p = term()
+    while true do
+      local t = peek()
+      if t and t.t == "+" then take(); p = kit.padd(p, term())
+      elseif t and t.t == "-" then take(); p = kit.psub(p, term())
+      else return p end
+    end
+  end
+
+  local p = expr()
+  local rest = peek()
+  if rest then kit.fail(rest.t == ")" and PARENS or kit.TYPO) end
+  return p, sorted(letters)
+end
+
+local function sides(toks, e)
+  if not e then
+    local L, ll = side(toks, 1, #toks)
+    return L, ll, {}, {}
+  end
+  local L, ll = side(toks, 1, e - 1)
+  local R, lr = side(toks, e + 1, #toks)
+  return L, ll, R, lr
+end
+
+local function finish(ok, ...)
+  work = nil
+  if not ok then error((...), 0) end
+  return ...
+end
+
+function kit.equation(text, most, toomany, check)
+  local toks = tokenize(text or "")
+  local eqs, named, count = {}, {}, 0
+  for i, t in ipairs(toks) do
+    if t.t == "=" then eqs[#eqs + 1] = i end
+    if t.t == "var" and not named[t.v] then named[t.v], count = true, count + 1 end
+  end
+  if most and count > most then kit.fail(toomany or "That has too many letters.") end
+  if #eqs > 1 then kit.fail("Use one = sign.") end
+  if check then
+    local l, r = {}, {}
+    for i, t in ipairs(toks) do
+      if t.t == "var" then ((eqs[1] and i > eqs[1]) and r or l)[t.v] = true end
+    end
+    check(sorted(l), sorted(r))
+  end
+  work = WORK
+  local L, ll, R, lr = finish(pcall(sides, toks, eqs[1]))
+  local seen, letters = {}, {}
+  for _, list in ipairs({ll, lr}) do
+    for _, v in ipairs(list) do
+      if not seen[v] then seen[v] = true; letters[#letters + 1] = v end
+    end
+  end
+  table.sort(letters)
+  return {poly = kit.psub(L, R), left = L, right = R, letters = letters,
+          lleft = ll, lright = lr, equals = eqs[1] ~= nil}
+end
+
+-- Text -----------------------------------------------------------------------
+
+function kit.chars(s)
+  local t = {}
+  for c in s:gmatch(UTF8) do t[#t + 1] = c end
+  return t
+end
+
+-- Result lines: a plain string, or kit.caption / kit.answer / kit.note.
+function kit.caption(s) return {text = s, style = "caption"} end
+function kit.answer(s) return {text = s, style = "answer"} end
+function kit.note(s) return {text = s, style = "note"} end
+
+-- The form -------------------------------------------------------------------
+--
+-- kit.app{
+--   fields = { {label = "Side a:", key = "a", kind = "number"}, ... },
+--   hint = "grey line shown before the first compute (optional)",
+--   compute = function(v) ... return {lines} end,
+--   slow = function(v) ... end,   -- optional, see below
+--   after = 1,                    -- optional, see below
+-- }
+-- Field kinds: "number" (digits . - / EE), "integer" (digits and -),
+-- "text" (any key, for equations and bases); or give accept = function(ch).
+-- A key goes in whole or not at all: the x² key types "^2" and 10ˣ types
+-- "10^(", so a number field turns those away instead of keeping their digits,
+-- and says so in one sentence (REJECT, or the field's reject = "...").
+-- required = false lets enter compute with the field blank.
+-- compute gets v[i] and v[key] as typed (both minus keys become "-"), returns
+-- result lines (nil leaves the screen alone) or calls kit.fail(sentence).
+-- slow(v) returns true when this compute may take long enough to notice (a
+-- few hundred ms of trial division on the calculator); enter then shows
+-- "Working..." first and runs the compute from the next timer tick.
+-- after = i: once a compute succeeds, the cursor goes back to field i with its
+-- text highlighted, and the next key typed starts a new entry there (del
+-- erases it, an arrow keeps it for editing). For a program used many times
+-- in a row with the other fields unchanged (Base Converter: the next number
+-- between the same two bases).
+--
+-- Keys: tab/shift+tab and up/down move between fields, left/right move the
+-- cursor, del erases, ctrl+del clears the field, esc clears the field and a
+-- second esc clears everything, enter computes. When the results run past the
+-- bottom, focus moves to them and up/down scroll; tab, esc or typing go back.
+
+local ui = {fields = {}, focus = 1, last = 1, results = {}, scroll = 0}
+kit.ui = ui
+
+local COLOR = {
+  text = {0, 0, 0}, caption = {100, 100, 100}, note = {100, 100, 100},
+  stale = {150, 150, 150}, box = {150, 150, 150}, focus = {20, 100, 210},
+  select = {190, 215, 250},
+  error = {185, 0, 0}, rule = {205, 205, 205}, bar = {165, 165, 165},
+}
+local FONT = {label = {11, "r"}, field = {12, "r"}}  -- size, style
+local LINE = {  -- result line styles: size, style, line step in pixels
+  normal = {12, "r", 18}, answer = {12, "b", 18}, error = {12, "r", 18},
+  caption = {10, "r", 16}, note = {10, "r", 16},
+}
+local ROW, BOX, PAD = 24, 21, 5   -- field row pitch, box height, side margin
+
+local ACCEPT = {
+  number = function(c) return c:find("^[%d%./%-]$") or c == EE end,
+  integer = function(c) return c:find("^[%d%-]$") end,
+  text = function(c) return c:byte() >= 32 end,
+}
+-- Shown when a key is turned away (a field can set its own with reject = ...).
+local REJECT = {
+  number = "This field takes a number, not letters or powers.",
+  integer = "This field takes a whole number.",
+  text = "That key doesn't go in this field.",
+}
+local SHOW = {  -- how a stored character is drawn in a field
+  number = {["-"] = NEG}, integer = {["-"] = NEG}, text = {["*"] = "\194\183"},
+}
+
+-- TI's √ glyph is made for templates and has no bar over the number, so
+-- result text gets one drawn over the digits after each √ ("√30/6" reads as
+-- √‾30 over 6). Where the bar starts (pixels back from the end of the √
+-- advance) and its row, measured per font on the emulated CX.
+local BAR = {r12 = {5, 2}, b12 = {1, 3}, r11 = {4, 3}, b11 = {1, 4}, r10 = {4, 3}, r16 = {7, 4}}
+-- The regular-weight √ also has wide side bearings (r10: 3 px of space on
+-- each side, a digit has 0 or 1), so "2√(98/3)" read as "2 √ (98/3)". Draw it
+-- KERN[1] px to the left and what follows it KERN[2] px further left: pixels
+-- trimmed from each side, measured per font on the emulated CX. The bold √
+-- is already tight.
+local KERN = {r10 = {2, 3}, r11 = {3, 3}, r12 = {3, 4}}
+local NOKERN = {0, 0}
+
+local function drawtext(gc, s, x, y, f)
+  local bar, kern = BAR[f[2] .. f[1]], KERN[f[2] .. f[1]] or NOKERN
+  local from = 1
+  while true do
+    local a = s:find(SQRT, from, true)
+    if not a then break end
+    local before = s:sub(from, a - 1)
+    if before ~= "" then gc:drawString(before, x, y, "top") end
+    x = x + gc:getStringWidth(before) - kern[1]
+    gc:drawString(SQRT, x, y, "top")
+    local w = gc:getStringWidth(SQRT)
+    from = a + #SQRT
+    local num = s:match("^%d+", from)
+    x = x + w - kern[2]
+    if bar and num then  -- the bar, from the top of the √ over the digits
+      local x0 = x + kern[2] - bar[1]
+      gc:fillRect(x0, y + bar[2], x + gc:getStringWidth(num) - x0, 1)
+    end
+  end
+  if from <= #s then gc:drawString(s:sub(from), x, y, "top") end
+end
+
+local function redraw() if platform then platform.window:invalidate() end end
+local function color(gc, c) gc:setColorRGB(c[1], c[2], c[3]) end
+local function font(gc, f) gc:setFont("sansserif", f[2], f[1]) end
+
+function kit.app(def)
+  ui.app, ui.fields = def, {}
+  for i, f in ipairs(def.fields) do
+    ui.fields[i] = {label = f.label, key = f.key, kind = f.kind or "number",
+      accept = f.accept, reject = f.reject, required = f.required ~= false,
+      max = f.max or 80, chars = {}, cur = 0}
+  end
+  ui.focus, ui.last, ui.results, ui.error, ui.notice, ui.working = 1, 1, {}, nil, nil, nil
+  if on then kit.install(on) end
+  redraw()
+  return def
+end
+
+function kit.values()
+  local v = {}
+  for i, f in ipairs(ui.fields) do
+    v[i] = table.concat(f.chars)
+    if f.key then v[f.key] = v[i] end
+  end
+  return v
+end
+
+-- Put text into a field directly (tests, or a program restoring state).
+function kit.set(i, text)
+  local f = ui.fields[i]
+  f.chars = kit.chars(text)
+  f.cur, f.select = #f.chars, nil
+  redraw()
+end
+
+-- Moving to field i (0 = the results) drops the highlight (after = ...)
+-- everywhere else.
+local function move(i)
+  ui.focus, ui.notice = i, nil
+  if i > 0 then ui.last = i end
+  for j, f in ipairs(ui.fields) do
+    if j ~= i and not (i == 0 and j == ui.last) then f.select = nil end
+  end
+  redraw()
+end
+
+local function run(v)
+  local ok, res = pcall(ui.app.compute, v)
+  if ok and res == nil then return redraw() end
+  ui.results, ui.error, ui.scroll, ui.stale, ui.fresh = {}, nil, 0, false, true
+  if ok then
+    if type(res) ~= "table" then res = {res} end
+    for i, l in ipairs(res) do
+      ui.results[i] = type(l) == "table" and l or {text = tostring(l), style = "normal"}
+    end
+    local a = ui.app.after
+    if a and ui.fields[a] then
+      move(a)
+      ui.fields[a].select = #ui.fields[a].chars > 0 or nil
+    end
+  elseif kit.isfail(res) then
+    ui.error = res.msg
+  else
+    ui.error = kit.TYPO
+    if kit.debug then ui.results[1] = kit.note(tostring(res)) end
+  end
+  redraw()
+end
+
+-- enter: compute now, or (a slow compute on the calculator) show
+-- "Working..." and compute on the first timer tick after it is painted.
+-- Any key pressed before that tick runs the compute at once, so a timer that
+-- never fires can't leave the form stuck.
+local function flush()
+  local v = ui.working
+  if not v then return false end
+  ui.working = nil
+  if timer then timer.stop() end
+  run(v)
+  return true
+end
+
+local function compute()
+  ui.notice = nil
+  if flush() then return end
+  for i, f in ipairs(ui.fields) do
+    if f.required and #f.chars == 0 then return move(i) end
+  end
+  local v = kit.values()
+  local slow = ui.app.slow
+  if slow and timer and platform then
+    local ok, yes = pcall(slow, v)
+    if ok and yes then
+      ui.working, ui.workshown = v, false
+      redraw()
+      timer.start(0.01)
+      return
+    end
+  end
+  run(v)
+end
+kit.compute = compute
+
+-- The timer tick that runs a slow compute (installed as on.timer).
+function kit.tick()
+  if ui.working and not ui.workshown then return end  -- not painted yet
+  if timer then timer.stop() end
+  flush()
+end
+
+-- fn(f) changes field f; it returns false when it changed nothing.
+local function edit(fn)
+  flush()
+  if ui.focus == 0 then ui.focus = ui.last end
+  local f = ui.fields[ui.focus]
+  ui.notice = nil
+  if f then
+    if fn(f) ~= false then ui.stale = true end
+    redraw()
+  end
+end
+
+function kit.install(on)
+  -- A key goes in whole or not at all (see kit.app above).
+  function on.charIn(ch)
+    edit(function(f)
+      local ok = f.accept or ACCEPT[f.kind] or ACCEPT.text
+      local cs = kit.chars((ch:gsub(NEG, "-")))
+      for _, c in ipairs(cs) do
+        if not ok(c) then
+          ui.notice = f.reject or REJECT[f.kind] or REJECT.text
+          return false
+        end
+      end
+      if #cs == 0 then return false end
+      if f.select then f.chars, f.cur, f.select = {}, 0, nil end  -- a new entry
+      if #f.chars + #cs > f.max then return false end
+      for _, c in ipairs(cs) do
+        table.insert(f.chars, f.cur + 1, c)
+        f.cur = f.cur + 1
+      end
+    end)
+  end
+  function on.backspaceKey()
+    edit(function(f)
+      if f.select then f.chars, f.cur, f.select = {}, 0, nil
+      elseif f.cur > 0 then table.remove(f.chars, f.cur); f.cur = f.cur - 1 end
+    end)
+  end
+  function on.clearKey() edit(function(f) f.chars, f.cur, f.select = {}, 0, nil end) end
+  function on.escapeKey()
+    flush()
+    ui.notice = nil
+    if ui.focus == 0 then return move(ui.last) end
+    local f = ui.fields[ui.focus]
+    if f and #f.chars > 0 then
+      f.chars, f.cur, f.select = {}, 0, nil
+    else
+      for _, g in ipairs(ui.fields) do g.chars, g.cur, g.select = {}, 0, nil end
+      ui.results, ui.error, ui.focus, ui.last = {}, nil, 1, 1
+    end
+    ui.stale = true
+    redraw()
+  end
+  function on.enterKey() compute() end
+  on.returnKey = on.enterKey
+  function on.tabKey()
+    if ui.focus == 0 then return move(ui.last) end
+    move(ui.focus % #ui.fields + 1)
+  end
+  function on.backtabKey()
+    if ui.focus == 0 then return move(ui.last) end
+    move((ui.focus - 2) % #ui.fields + 1)
+  end
+  function on.arrowKey(key)
+    local f = ui.fields[ui.focus]
+    ui.notice = nil
+    if ui.focus == 0 then
+      if key == "up" and ui.scroll == 0 then return move(ui.last) end
+      if key == "up" then ui.scroll = ui.scroll - 1 end
+      if key == "down" and ui.scroll < (ui.maxscroll or 0) then ui.scroll = ui.scroll + 1 end
+    elseif key == "up" and ui.focus > 1 then move(ui.focus - 1)
+    elseif key == "down" and ui.focus < #ui.fields then move(ui.focus + 1)
+    elseif key == "down" and (ui.maxscroll or 0) > 0 then move(0)
+    elseif key == "left" or key == "right" then
+      f.select = nil                   -- an arrow keeps a highlighted entry
+      if key == "left" and f.cur > 0 then f.cur = f.cur - 1 end
+      if key == "right" and f.cur < #f.chars then f.cur = f.cur + 1 end
+    end
+    redraw()
+  end
+  function on.mouseDown(_, y)
+    local i = floor((y - 3) / ROW) + 1
+    if ui.fields[i] then move(i) end
+  end
+  on.timer = kit.tick
+  on.paint = kit.paint
+  function on.resize() redraw() end
+end
+
+-- Where a word too wide for any line (a long exact answer) breaks: between
+-- two factors ")(" that fit, else at its last kept space that fits, else
+-- before its last "/" that fits, else before another symbol, so a number is
+-- never split ("...√9007199254740881" then "/9007199254740881 ≈ ...", not
+-- ".../9007199254740" then "881 ≈ ...") and a factor stays whole
+-- ("(1/50000000)(50000000x - 50000001)" then "(x - 1)", not "(x -" then "1)").
+-- A line is never just an operator ("=", "+" alone above a number too wide
+-- to share its line) and never starts with the "/2" of ")/2"; those breaks
+-- are taken only before cutting a number.
+-- Only a run of digits wider than the whole line is cut where it must be.
+-- Returns how many characters go on this line.
+local OPS = {["="] = true, ["+"] = true, ["-"] = true, [kit.APPROX] = true}
+
+-- The first n characters of cs are one operator and spaces.
+local function lone(cs, n)
+  local op
+  for i = 1, n do
+    local c = cs[i]
+    if c ~= NBSP and c ~= " " then
+      if op or not OPS[c] then return false end
+      op = c
+    end
+  end
+  return op ~= nil
+end
+
+-- A kept space outside brackets comes first, then the "/" after a "²"
+-- outside brackets ("(y - 513/329)²" then "/(27163977453/17318560000)"),
+-- then a kept space inside brackets ("(y -" then "513/329)²" only when
+-- nothing else fits). The space just after a "≈" comes after those: a line
+-- breaks before the ≈ ("b = √10257321695/41280" then "≈ 2.453450496,").
+local function breakat(cs, fits)
+  local factor, space, square, inner, approx, slash, other, poor, any
+  local s, depth = "", 0
+  for j, c in ipairs(cs) do
+    if j > 1 then                        -- the first j - 1 characters fit
+      local n = j - 1
+      if c == "(" and cs[n] == ")" then factor = n end
+      if c == NBSP then
+        if lone(cs, n) then poor = n
+        elseif cs[n] == kit.APPROX then approx = n
+        elseif depth > 0 then inner = n
+        else space = n end
+      elseif c == "/" then
+        if cs[n] == ")" then poor = n
+        elseif cs[n] == "\194\178" and depth == 0 then square = n
+        else slash = n end
+      elseif not c:find("^%d$") and cs[n] ~= SQRT then
+        if lone(cs, n) then poor = n else other = n end
+      end
+    end
+    if c == "(" then depth = depth + 1 elseif c == ")" and depth > 0 then depth = depth - 1 end
+    s = s .. c
+    if not fits(s) then break end
+    any = j
+  end
+  local best = factor or space or square or inner or approx or slash or other
+  if best or not poor or not lone(cs, poor) then return best or poor or any end
+  -- an operator alone, then a word wider than any line ("= 7732345000..."):
+  -- that word is cut anyway, so the operator stays with its first part
+  local word, k = {}, poor + 1
+  while cs[k] == NBSP or cs[k] == " " do k = k + 1 end
+  while cs[k] and cs[k] ~= NBSP and cs[k] ~= " " do word[#word + 1] = cs[k]; k = k + 1 end
+  if any and any > k - #word - 1 and not fits(table.concat(word)) then return any end
+  return poor
+end
+
+-- Break text into lines no wider than width, at spaces (not no-break
+-- spaces); a word too wide for a line breaks as breakat says.
+local function wrap(gc, text, width, out)
+  local function fits(s) return gc:getStringWidth((s:gsub(NBSP, " "))) <= width end
+  local function emit(s) out[#out + 1] = (s:gsub(NBSP, " ")) end
+  local line = ""
+  for word in text:gmatch("%S+") do
+    local try = line == "" and word or (line .. " " .. word)
+    if fits(try) then
+      line = try
+    else
+      local cs = kit.chars(line)
+      if line ~= "" and lone(cs, #cs) then
+        line = line .. NBSP .. word          -- the operator goes with the word
+      else
+        if line ~= "" then emit(line) end
+        line = word
+      end
+      while not fits(line) do
+        local cs = kit.chars(line)
+        local n = breakat(cs, fits)
+        if not n then break end
+        emit(table.concat(cs, "", 1, n))
+        line = table.concat(cs, "", n + 1)
+        if line:sub(1, #NBSP) == NBSP then line = line:sub(#NBSP + 1) end
+      end
+    end
+  end
+  emit(line)
+end
+
+local function paintfield(gc, f, i, x, y, w)
+  local focused = ui.focus == i
+  font(gc, FONT.label); color(gc, COLOR.text)
+  gc:drawString(f.label, PAD, y + 1, "top")
+  color(gc, focused and COLOR.focus or COLOR.box)
+  gc:drawRect(x, y, w, BOX)
+  if focused then gc:drawRect(x + 1, y + 1, w - 2, BOX - 2) end
+  font(gc, FONT.field)
+  local show = SHOW[f.kind] or {}
+  local shown = {}
+  for j, c in ipairs(f.chars) do shown[j] = show[c] or c end
+  local before = gc:getStringWidth(table.concat(shown, "", 1, f.cur))
+  local shift = math.max(0, before - (w - 10))
+  gc:clipRect("set", x + 2, y + 2, w - 4, BOX - 4)
+  if f.select then
+    color(gc, COLOR.select)
+    gc:fillRect(x + 3 - shift, y + 3, gc:getStringWidth(table.concat(shown)) + 2, BOX - 6)
+  end
+  color(gc, COLOR.text)
+  gc:drawString(table.concat(shown), x + 4 - shift, y, "top")
+  if focused then
+    local cx = x + 4 - shift + before
+    gc:fillRect(cx, y + 4, 1, BOX - 8)
+  end
+  gc:clipRect("reset")
+end
+
+function kit.paint(gc)
+  local W, H = platform.window:width(), platform.window:height()
+  color(gc, {255, 255, 255}); gc:fillRect(0, 0, W, H)
+
+  -- Results first: whether they overflow decides where the focus goes.
+  local top = 4 + #ui.fields * ROW + 4
+  local lines = {}
+  local function add_lines(text, style)
+    font(gc, LINE[style])
+    local out = {}
+    wrap(gc, text, W - 2 * PAD - 6, out)
+    for _, t in ipairs(out) do lines[#lines + 1] = {text = t, style = style} end
+  end
+  if ui.working then
+    add_lines("Working...", "note")
+    ui.workshown = true
+  else
+    -- a turned-away key's sentence stands in for an older error sentence
+    if ui.notice or ui.error then add_lines(ui.notice or ui.error, "error") end
+    for _, l in ipairs(ui.results) do add_lines(l.text, LINE[l.style] and l.style or "normal") end
+    if not ui.error and #ui.results == 0 and ui.app and ui.app.hint then add_lines(ui.app.hint, "note") end
+  end
+
+  local room, used, maxscroll = H - top - 2, 0, 0
+  for j = #lines, 1, -1 do
+    used = used + LINE[lines[j].style][3]
+    if used > room then maxscroll = j; break end
+  end
+  ui.maxscroll = maxscroll
+  if ui.scroll > maxscroll then ui.scroll = maxscroll end
+  if ui.fresh then
+    ui.fresh = false
+    if maxscroll > 0 then ui.focus = 0 end
+  end
+
+  -- Fields
+  font(gc, FONT.label)
+  local lw = 0
+  for _, f in ipairs(ui.fields) do lw = math.max(lw, gc:getStringWidth(f.label)) end
+  local bx = PAD + lw + 6
+  for i, f in ipairs(ui.fields) do paintfield(gc, f, i, bx, 4 + (i - 1) * ROW, W - PAD - bx) end
+  color(gc, COLOR.rule)
+  gc:fillRect(PAD, top - 4, W - 2 * PAD, 1)
+
+  -- Results
+  local y = top
+  for j = ui.scroll + 1, #lines do
+    local l = lines[j]
+    local f = LINE[l.style]
+    if y + f[3] > top + room then break end
+    font(gc, f)
+    local c = COLOR[l.style] or COLOR.text
+    if ui.stale and l.style ~= "error" and l.style ~= "note" then c = COLOR.stale end
+    color(gc, c)
+    drawtext(gc, l.text, PAD, y, f)
+    y = y + f[3]
+  end
+  if maxscroll > 0 then
+    local track = room
+    local thumb = math.max(12, floor(track * (#lines - maxscroll) / #lines))
+    local ty = top + floor((track - thumb) * ui.scroll / maxscroll)
+    color(gc, ui.focus == 0 and COLOR.focus or COLOR.bar)
+    gc:fillRect(W - 4, ty, 3, thumb)
+  end
+end
+
+return kit
+
+end)()
+-- tns: Pacman
+-- Original Lua and vector art. Arcade facts: https://pacman.holenet.info/
+-- Local tile y excludes the three arcade header rows. U,L,D,R tie priority.
+local P = {}
+local floor,abs,min,max = math.floor,math.abs,math.min,math.max
+local D={{0,-1},{-1,0},{0,1},{1,0}}
+local O={3,4,1,2}
+local MAP={
+'############################',
+'#............##............#',
+'#.####.#####.##.#####.####.#',
+'#o####.#####.##.#####.####o#',
+'#.####.#####.##.#####.####.#',
+'#..........................#',
+'#.####.##.########.##.####.#',
+'#.####.##.########.##.####.#',
+'#......##....##....##......#',
+'######.##### ## #####.######',
+'xxxxx#.##### ## #####.#xxxxx',
+'xxxxx#.##          ##.#xxxxx',
+'xxxxx#.## ###--### ##.#xxxxx',
+'######.## #HHHHHH# ##.######',
+'      .   #HHHHHH#   .      ',
+'######.## #HHHHHH# ##.######',
+'xxxxx#.## ######## ##.#xxxxx',
+'xxxxx#.##          ##.#xxxxx',
+'xxxxx#.## ######## ##.#xxxxx',
+'######.## ######## ##.######',
+'#............##............#',
+'#.####.#####.##.#####.####.#',
+'#.####.#####.##.#####.####.#',
+'#o..##.......  .......##..o#',
+'###.##.##.########.##.##.###',
+'###.##.##.########.##.##.###',
+'#......##....##....##......#',
+'#.##########.##.##########.#',
+'#.##########.##.##########.#',
+'#..........................#',
+'############################'}
+P.map,P.directions=MAP,D
+P.base=75.75757625/8 -- Dossier A.1, 100% tiles/s
+local BLUE={6,5,4,3,2,5,2,2,1,5,2,1,1,3,1,1,0,1,0,0,0}
+local FLASH={5,5,5,5,5,5,5,5,3,5,5,3,3,5,3,3,0,3,0,0,0}
+local ELROY={20,30,40,40,40,50,50,50,60,60,60,80,80,80,100,100,100,100,120,120,120}
+local FRUIT={{'Cherry',100},{'Strawberry',300},{'Peach',500},{'Peach',500},
+ {'Apple',700},{'Apple',700},{'Grapes',1000},{'Grapes',1000},
+ {'Galaxian',2000},{'Galaxian',2000},{'Bell',3000},{'Bell',3000},{'Key',5000}}
+local CORNER={{25,-3},{2,-3},{27,32},{0,32}}
+function P.frightTime(l) return BLUE[min(l,21)] end
+function P.flashes(l) return FLASH[min(l,21)] end
+function P.fruit(l) return FRUIT[min(l,13)] end
+function P.schedule(l)
+ local a=l<5 and 7 or 5
+ return {a,20,a,20,5,l==1 and 20 or (l<5 and 1033 or 1037),l==1 and 5 or 1/60}
+end
+function P.cell(x,y)
+ if y==14 and (x<0 or x>27) then return ' ' end
+ if x<0 or x>27 or y<0 or y>30 then return 'x' end
+ return MAP[y+1]:sub(x+1,x+1)
+end
+function P.open(x,y,eyes)
+ local c=P.cell(x,y)
+ return c~='#' and c~='x' and (eyes or (c~='H' and c~='-'))
+end
+function P.tile(a) return floor(a.x+0.5),floor(a.y+0.5) end
+function P.wrap(a)
+ if a.y==14 then
+  if a.dir==2 and a.x < -1 then a.x=a.x+30 elseif a.dir==4 and a.x>28 then a.x=a.x-30 end
+ end
+end
+function P.tunnel(a) return floor(a.y+0.5)==14 and (a.x<5 or a.x>22) end
+function P.elroy(s)
+ if s.elroyHold then return 0 end
+ local dots=ELROY[min(s.level,21)]
+ return s.remaining<=dots/2 and 2 or (s.remaining<=dots and 1 or 0)
+end
+function P.speed(s,a)
+ local l=s.level
+ local pn,pf,gn,gf,gt=1,1,.95,.60,.50
+ if l==1 then pn,pf,gn,gf,gt=.80,.90,.75,.50,.40
+ elseif l<5 then pn,pf,gn,gf,gt=.90,.95,.85,.55,.45
+ elseif l>=21 then pn=.90 end
+ if not a.id then return P.base*(s.fright>0 and pf or pn) end
+ if a.state=='eyes' then return P.base*2 end -- return speed by feel
+ if a.state=='house' or a.state=='exit' or a.state=='enter' then return P.base*.40 end
+ if P.tunnel(a) then return P.base*gt end
+ if a.blue then return P.base*gf end
+ local e=a.id==1 and P.elroy(s) or 0
+ if e>0 then gn=(l==1 and .75 or (l<5 and .85 or .95))+e*.05 end
+ return P.base*gn
+end
+function P.target(s,g)
+ if g.state=='eyes' then return 13,11 end
+ if s.mode=='scatter' and not (g.id==1 and P.elroy(s)>0) then return CORNER[g.id][1],CORNER[g.id][2] end
+ local x,y=P.tile(s.pac);local v=D[s.pac.dir]
+ if g.id==1 then return x,y end
+ if g.id==2 then return x+4*v[1]-(s.pac.dir==1 and 4 or 0),y+4*v[2] end
+ if g.id==3 then
+  local bx,by=P.tile(s.ghosts[1]);local ax,ay=x+2*v[1]-(s.pac.dir==1 and 2 or 0),y+2*v[2]
+  return ax*2-bx,ay*2-by
+ end
+ local gx,gy=P.tile(g)
+ if (gx-x)^2+(gy-y)^2>=64 then return x,y end
+ return CORNER[4][1],CORNER[4][2]
+end
+function P.random(s) s.seed=(s.seed*48271)%2147483647;return s.seed end
+local function can(a,d,x,y) return P.open(x+D[d][1],y+D[d][2],a.state=='eyes') end
+function P.choose(s,g,x,y)
+ local candidates={}
+ for d=1,4 do
+  local forbidden=d==1 and not g.blue and g.state~='eyes' and (y==11 or y==23) and (x==12 or x==15)
+  if d~=O[g.dir] and not forbidden and can(g,d,x,y) then candidates[#candidates+1]=d end
+ end
+ if #candidates==0 then return O[g.dir] end
+ if g.blue then
+  local d=P.random(s)%4+1;local clockwise={4,1,2,3}
+  for _=1,4 do
+   for _,v in ipairs(candidates) do if v==d then return d end end
+   d=clockwise[d]
+  end
+ end
+ local tx,ty=P.target(s,g);local best,dist=candidates[1],1e9
+ for _,d in ipairs(candidates) do
+  local dx,dy=x+D[d][1]-tx,y+D[d][2]-ty;local n=dx*dx+dy*dy
+  if n<dist then best,dist=d,n end
+ end
+ return best
+end
+function P.addScore(s,n)
+ s.score=s.score+n;s.high=max(s.high,s.score)
+ if not s.extra and s.score>=10000 then s.extra=true;s.lives=s.lives+1 end
+end
+local function release(s,g) g.state='exit';g.nextDir=nil;if g.id==4 then s.elroyHold=false end end
+function P.house(s,dot,dt)
+ s.noDot=dot and 0 or s.noDot+(dt or 0)
+ local preferred
+ for i=2,4 do if s.ghosts[i].state=='house' then preferred=s.ghosts[i];break end end
+ if s.globalDots then
+  if dot then
+   s.globalDots=s.globalDots+1
+   if s.globalDots==7 and s.ghosts[2].state=='house' then release(s,s.ghosts[2]) end
+   if s.globalDots==17 and s.ghosts[3].state=='house' then release(s,s.ghosts[3]) end
+   if s.globalDots==32 and s.ghosts[4].state=='house' then s.globalDots=nil end
+  end
+ elseif preferred and dot then preferred.dots=preferred.dots+1 end
+ if not s.globalDots then
+  for i=2,4 do
+   local g=s.ghosts[i]
+   local limit=i==2 and 0 or (i==3 and (s.level==1 and 30 or 0) or (s.level==1 and 60 or (s.level==2 and 50 or 0)))
+   if g.state=='house' then if g.dots>=limit then release(s,g) else break end end
+  end
+ end
+ if preferred and preferred.state=='house' and s.noDot>=(s.level<5 and 4 or 3) then release(s,preferred);s.noDot=0 end
+end
+local function reverse(s)
+ for _,g in ipairs(s.ghosts) do
+  if g.state~='eyes' and g.state~='enter' then
+   g.reverse=true
+   if g.state=='house' or g.state=='exit' then g.exitDir=4 end
+  end
+ end
+end
+function P.energize(s)
+ s.fright,s.chain=P.frightTime(s.level),0;reverse(s)
+ for _,g in ipairs(s.ghosts) do g.blue=s.fright>0 and g.state~='eyes' and g.state~='enter' end
+end
+function P.timers(s,dt)
+ local active=min(dt,s.fright);s.fright=max(0,s.fright-dt)
+ if s.fright==0 then for _,g in ipairs(s.ghosts) do g.blue=false end end
+ s.modeTime=s.modeTime+dt-active;local times=P.schedule(s.level)
+ while times[s.phase] and s.modeTime+1e-8>=times[s.phase] do
+  s.modeTime=s.modeTime-times[s.phase];s.phase=s.phase+1
+  s.mode=s.phase%2==1 and 'scatter' or 'chase';reverse(s)
+ end
+ s.fruitTime=max(0,s.fruitTime-dt);s.popupTime=max(0,s.popupTime-dt)
+end
+function P.resetActors(s,death)
+ s.pac={x=13.5,y=23,dir=2,want=2,stall=0}
+ local old=s.ghosts;s.ghosts={}
+ for i=1,4 do
+  s.ghosts[i]={id=i,x=({13.5,13.5,11.5,15.5})[i],y=i==1 and 11 or 14,
+   dir=i==1 and 2 or 1,state=i==1 and 'roam' or 'house',dots=death and old[i].dots or 0,
+   blue=false,reverse=false,exitDir=2}
+ end
+ s.mode,s.modeTime,s.phase,s.fright,s.chain,s.noDot,s.seed='scatter',0,1,0,0,0,1
+ s.fruitTime,s.popupTime,s.freeze=0,0,0;s.globalDots=death and 0 or nil;s.elroyHold=death or false
+ s.state,s.delay='ready',2
+end
+function P.board(s)
+ s.dots,s.remaining,s.eaten={},0,0
+ for y=0,30 do for x=0,27 do
+  local c=P.cell(x,y)
+  if c=='.' or c=='o' then s.dots[y*28+x]=c;s.remaining=s.remaining+1 end
+ end end
+ P.resetActors(s,false)
+end
+function P.new(high)
+ local s={score=0,high=high or 0,lives=3,level=1,extra=false,clock=0,paused=false};P.board(s);return s
+end
+function P.eat(s)
+ local x,y=P.tile(s.pac);local key=y*28+x;local c=s.dots[key]
+ if c then
+  s.dots[key]=nil;s.remaining=s.remaining-1;s.eaten=s.eaten+1;P.addScore(s,c=='o' and 50 or 10)
+  s.pac.stall=c=='o' and 3/60 or 1/60
+  if c=='o' then P.energize(s) end
+  P.house(s,true,0)
+  if s.eaten==70 or s.eaten==170 then s.fruitTime=9+P.random(s)%1000/1000 end
+  if s.remaining==0 then s.state,s.delay='clear',2 end
+ end
+ if s.fruitTime>0 and y==17 and abs(s.pac.x-13.5)<.7 then
+  P.addScore(s,P.fruit(s.level)[2]);s.fruitTime=0;s.popup,s.popupTime=tostring(P.fruit(s.level)[2]),1
+  s.popupX,s.popupY=13.5,17
+ end
+end
+-- Exact centers prevent skipped junctions. Buffered diagonal pre-turn 3/8 tile.
+function P.movePac(s,dt)
+ local a=s.pac
+ if not a.corner and a.want==O[a.dir] then a.dir=a.want end
+ while dt>1e-9 do
+  if a.stall>0 then
+   local held=min(dt,a.stall);a.stall=a.stall-held;dt=dt-held
+  else
+   local speed=P.speed(s,a);local budget=speed*dt;local moved=0
+   if a.corner then
+    local c=a.corner;local n=min(budget,c.left)
+    a.x,a.y=a.x+(D[c.old][1]+D[a.dir][1])*n,a.y+(D[c.old][2]+D[a.dir][2])*n
+    c.left=c.left-n;moved=n
+    if c.left<1e-8 then
+     if D[a.dir][1]==0 then a.x=c.x else a.y=c.y end
+     a.corner=nil
+    end
+   else
+    local x,y=P.tile(a);local v=D[a.dir]
+    local centered=abs(a.x-x)<1e-7 and abs(a.y-y)<1e-7
+    if centered and can(a,a.want,x,y) then a.dir=a.want;v=D[a.dir] end
+    if centered and not can(a,a.dir,x,y) then break end
+    local axis=v[1]~=0 and a.x or a.y;local sign=v[1]~=0 and v[1] or v[2]
+    local middle=v[1]~=0 and x or y
+    local nextAxis=sign>0 and floor(axis+1e-7)+1 or math.ceil(axis-1e-7)-1
+    local distance=abs(nextAxis-axis)
+    local nx,ny=v[1]~=0 and nextAxis or x,v[2]~=0 and nextAxis or y
+    local perpendicular=(a.want-a.dir)%2==1
+    local passed=(axis-middle)*sign
+    if perpendicular and passed>1e-7 and passed<=3/8 and can(a,a.want,x,y) then
+     a.corner={old=O[a.dir],left=passed,x=x,y=y};a.dir=a.want
+    elseif perpendicular and can(a,a.want,nx,ny) and distance<=3/8+1e-7 then
+     a.corner={old=a.dir,left=distance,x=nx,y=ny};a.dir=a.want
+    else
+     local n=min(budget,distance)
+     if perpendicular and can(a,a.want,nx,ny) and distance>3/8 then n=min(n,distance-3/8) end
+     a.x,a.y=a.x+v[1]*n,a.y+v[2]*n;moved=n;P.wrap(a)
+    end
+   end
+   dt=dt-moved/speed
+   P.eat(s)
+   if s.state~='play' then break end
+  end
+ end
+end
+local function approach(a,tx,ty,n)
+ local dx,dy=tx-a.x,ty-a.y;local dist=abs(dx)+abs(dy)
+ if dist<=n then a.x,a.y=tx,ty;return true end
+ if abs(dx)>1e-7 then a.x=a.x+(dx>0 and 1 or -1)*min(n,abs(dx));a.dir=dx>0 and 4 or 2
+ else a.y=a.y+(dy>0 and 1 or -1)*n;a.dir=dy>0 and 3 or 1 end
+ return false
+end
+function P.moveGhost(s,g,dt)
+ local n=P.speed(s,g)*dt
+ if g.state=='house' then g.y=14+.35*math.sin(s.clock*5+g.id);return
+ elseif g.state=='exit' then
+  if abs(g.x-13.5)>1e-7 then approach(g,13.5,g.y,n)
+  elseif approach(g,13.5,11,n) then g.state='roam';g.dir=g.exitDir;g.reverse=false end
+  return
+ elseif g.state=='enter' then
+  if abs(g.x-13.5)>1e-7 then approach(g,13.5,g.y,n)
+  elseif approach(g,13.5,14,n) then
+   g.state='house';g.blue=false;g.reverse=false;g.exitDir=2
+   if g.id==1 then release(s,g) else P.house(s,false,0) end
+  end
+  return
+ end
+ while n>1e-8 do
+  local x,y=P.tile(g)
+  if abs(g.x-x)<1e-7 and abs(g.y-y)<1e-7 then
+   if g.state=='eyes' and x==13 and y==11 then g.state='enter';return end
+   if g.reverse then g.dir=O[g.dir];g.reverse=false;g.nextDir=nil
+   else g.dir=g.nextDir or P.choose(s,g,x,y) end
+   local nx,ny=x+D[g.dir][1],y+D[g.dir][2];g.nextDir=P.choose(s,g,nx,ny)
+  end
+  local v=D[g.dir];local axis=v[1]~=0 and g.x or g.y;local sign=v[1]~=0 and v[1] or v[2]
+  local nextAxis=sign>0 and floor(axis+1e-7)+1 or math.ceil(axis-1e-7)-1
+  local m=min(n,abs(nextAxis-axis));g.x,g.y=g.x+v[1]*m,g.y+v[2]*m;n=n-m;P.wrap(g)
+ end
+end
+function P.collide(s)
+ local x,y=P.tile(s.pac)
+ for _,g in ipairs(s.ghosts) do local gx,gy=P.tile(g)
+  if g.state=='roam' and gx==x and gy==y then
+   if g.blue then
+    local points=200*2^s.chain;s.chain=min(3,s.chain+1);P.addScore(s,points)
+    g.state='eyes';g.blue=false;g.reverse=false;g.nextDir=nil
+    s.popup,s.popupTime=tostring(points),1;s.popupX,s.popupY=g.x,g.y;s.freeze=.6
+   else s.state,s.delay='dying',1.5;s.popupTime=0;return end
+  end
+ end
+end
+function P.step(s,dt)
+ if s.paused or s.state=='title' or s.state=='over' then return end
+ s.clock=s.clock+dt
+ if s.state~='play' then
+  s.delay=s.delay-dt
+  if s.delay<=0 then
+   if s.state=='ready' then s.state='play';P.house(s,false,0)
+   elseif s.state=='dying' then
+    s.lives=s.lives-1;if s.lives<=0 then s.state='over' else P.resetActors(s,true) end
+   elseif s.state=='clear' then s.level=s.level+1;P.board(s) end
+  end
+  return
+ end
+ if (s.freeze or 0)>0 then s.freeze=max(0,s.freeze-dt);return end
+ P.timers(s,dt);P.house(s,false,dt);P.movePac(s,dt)
+ if s.state~='play' then return end
+ for _,g in ipairs(s.ghosts) do P.moveGhost(s,g,dt) end
+ P.collide(s)
+end
+function P.advance(s,dt)
+ s.accumulator=(s.accumulator or 0)+max(0,min(dt,.25))
+ while s.accumulator+1e-9>=1/120 do P.step(s,1/120);s.accumulator=s.accumulator-1/120 end
+end
+-- Hidden WALK fixtures use real eat/collision/level logic in the release file.
+function P.fixture(s,n)
+ s.paused=false;s.freeze=0;s.state='play'
+ if n==1 then
+  s.pac={x=1,y=3,dir=3,want=3,stall=0};P.eat(s)
+  for i,g in ipairs(s.ghosts) do g.state='roam';g.x=1+i*2;g.y=5;g.blue=true;g.dir=2;g.nextDir=nil end
+ elseif n==2 then
+  local g=s.ghosts[1];g.state='roam';g.blue=true;g.x=s.pac.x;g.y=s.pac.y;P.collide(s)
+ elseif n==3 or n==4 then
+  s.fright=0;if n==4 then s.lives=1 end
+  local g=s.ghosts[1];g.state='roam';g.blue=false;g.x=s.pac.x;g.y=s.pac.y;P.collide(s)
+  if n==4 then for _=1,7 do P.advance(s,.25) end else P.advance(s,.25);P.advance(s,.25) end
+ elseif n==5 then
+  s.dots={[29*28+1]='.'};s.remaining=1;s.pac={x=1,y=29,dir=4,want=4,stall=0};P.eat(s)
+  for _=1,9 do P.advance(s,.25) end
+ elseif n==7 or n==8 then
+  s.popup='200';s.popupTime=1;s.popupX=n==7 and -1 or 28;s.popupY=14
+ elseif n==9 then
+  s.clock=0
+ elseif n==0 then
+  s.clock=.3
+ elseif n==6 then
+  s.pac={x=-.8,y=14,dir=2,want=2,stall=0};P.movePac(s,.1)
+  local g=s.ghosts[1];g.x=2;g.y=14;g.dir=2;g.state='roam'
+ end
+ s.paused=true
+end
+-- Keep measured popup ink inside the maze, even at either tunnel seam.
+function P.popupPosition(cx,cy,width,height,ox,oy,t)
+ return max(ox+1,min(ox+28*t-width-1,cx-width/2)),max(oy+1,min(oy+31*t-height-1,cy-height/2))
+end
+function P.powerVisible(clock) return floor(clock*4)%2==0 end
+kit.pacman=P
+local game=P.new(0);game.state='title'
+local debugOn,walk,typed=false,false,''
+local titleRefresh=4 -- Brief redraws after opening / resizing
+local stats={samples={},paint=0,work=0,last=nil,dt=0}
+local function now() return timer.getMilliSecCounter() end
+local function invalidate() if platform and platform.window then platform.window:invalidate() end end
+local function color(gc,r,g,b) gc:setColorRGB(r,g,b) end
+local function text(gc,s,x,y,size,r,g,b)
+ color(gc,r or 235,g or 235,b or 235);gc:setFont('sansserif','r',size or 9);gc:drawString(s,x,y,'top')
+end
+local function pacDraw(gc,x,y,dir,phase,r,death)
+ color(gc,255,225,0)
+ if death then
+  local angle=min(178,(1.5-game.delay)/1.5*175);gc:fillArc(x-r,y-r,r*2,r*2,90+angle,360-angle*2)
+ else
+  local angle=({90,180,270,0})[dir];local mouth=phase and 38 or 8
+  gc:fillArc(x-r,y-r,r*2,r*2,angle+mouth,360-mouth*2)
+ end
+end
+local COLORS={{255,40,40},{255,160,195},{30,230,240},{255,160,50}}
+local function ghostDraw(gc,g,x,y,scale)
+ local r=4*scale
+ local flash=g.blue and game.fright<P.flashes(game.level)*.4 and floor(game.fright/.2)%2==0
+ if g.state~='eyes' and g.state~='enter' then
+  local c=g.blue and (flash and {245,245,245} or {35,55,230}) or COLORS[g.id]
+  color(gc,c[1],c[2],c[3]);gc:fillArc(x-r,y-r,r*2,r*2,0,180);gc:fillRect(x-r,y,r*2,r)
+  gc:fillPolygon({x-r,y+r,x-r+2*scale,y+r-2*scale,x,y+r,x+2*scale,y+r-2*scale,x+r,y+r})
+ end
+ if g.blue then
+  color(gc,flash and 220 or 255,flash and 40 or 220,flash and 40 or 170)
+  gc:fillRect(x-2*scale,y-scale,scale,scale);gc:fillRect(x+scale,y-scale,scale,scale)
+  gc:drawPolyLine({x-3*scale,y+2*scale,x-2*scale,y+scale,x-scale,y+2*scale,x,y+scale,x+scale,y+2*scale,x+2*scale,y+scale})
+ else
+  color(gc,250,250,250);gc:fillRect(x-3*scale,y-2*scale,2*scale,3*scale);gc:fillRect(x+scale,y-2*scale,2*scale,3*scale)
+  color(gc,30,70,220);local v=D[g.dir]
+  gc:fillRect(x-2.5*scale+v[1]*scale/2,y-scale+v[2]*scale/2,scale,scale)
+  gc:fillRect(x+1.5*scale+v[1]*scale/2,y-scale+v[2]*scale/2,scale,scale)
+ end
+end
+local function fruitDraw(gc,x,y,l)
+ local name=P.fruit(l)[1]
+ if name=='Key' then
+  color(gc,235,230,100);gc:drawArc(x-3,y-4,5,5,0,360);gc:drawLine(x,y,x,y+5);gc:drawLine(x,y+3,x+3,y+3)
+ elseif name=='Bell' then
+  color(gc,255,220,40);gc:fillArc(x-4,y-4,8,10,0,180);gc:fillRect(x-4,y,8,3);color(gc,255,255,255);gc:fillRect(x-1,y+3,2,1)
+ elseif name=='Galaxian' then
+  color(gc,255,220,40);gc:fillPolygon({x-5,y-3,x-3,y+2,x,y,x+3,y+2,x+5,y-3,x,y+5});color(gc,255,60,40);gc:fillRect(x-1,y-3,2,6)
+ elseif name=='Cherry' then
+  color(gc,255,40,50);gc:fillArc(x-5,y,5,5,0,360);gc:fillArc(x+1,y-1,5,5,0,360);color(gc,40,210,70);gc:drawPolyLine({x-3,y,x,y-5,x+3,y-1})
+ elseif name=='Grapes' then
+  color(gc,130,90,250);gc:fillArc(x-4,y-2,5,5,0,360);gc:fillArc(x,y-2,5,5,0,360);gc:fillArc(x-2,y+1,5,5,0,360);color(gc,45,220,80);gc:drawLine(x,y-2,x+1,y-5)
+ else
+  local c=name=='Peach' and {255,180,100} or {250,55,65}
+  color(gc,c[1],c[2],c[3]);gc:fillArc(x-4,y-3,8,8,0,360);color(gc,45,220,80);gc:drawLine(x,y-3,x+3,y-5)
+  if name=='Strawberry' then color(gc,255,220,90);gc:fillRect(x-1,y,1,1);gc:fillRect(x+1,y+2,1,1) end
+ end
+end
+-- Trace each wall outline once; rounded polylines cost one draw call per loop.
+local WALLS={}
+local edges={}
+local function edge(x,y,u,v)
+ local key=x..','..y
+ edges[key]={x=x,y=y,u=u,v=v}
+end
+for y=0,30 do for x=0,27 do if P.cell(x,y)=='#' then
+ if P.cell(x,y-1)~='#' then edge(x,y,x+1,y) end
+ if P.cell(x+1,y)~='#' then edge(x+1,y,x+1,y+1) end
+ if P.cell(x,y+1)~='#' then edge(x+1,y+1,x,y+1) end
+ if P.cell(x-1,y)~='#' then edge(x,y+1,x,y) end
+end end end
+while next(edges) do
+ local key,e=next(edges);local start=key;local points={}
+ repeat
+  points[#points+1]={e.x,e.y};edges[key]=nil
+  key=e.u..','..e.v;e=edges[key]
+ until key==start or not e
+ -- Keep only corner vertices.
+ local corners={}
+ for i,v in ipairs(points) do
+  local prev=points[(i-2)%#points+1];local aft=points[i%#points+1]
+  if (v[1]-prev[1])*(aft[2]-v[2])~=(v[2]-prev[2])*(aft[1]-v[1]) then corners[#corners+1]=v end
+ end
+ local poly={}
+ for i,v in ipairs(corners) do
+  local prev=corners[(i-2)%#corners+1];local aft=corners[i%#corners+1]
+  local px,py=v[1]-prev[1],v[2]-prev[2];local nx,ny=aft[1]-v[1],aft[2]-v[2]
+  local pl,nl=abs(px)+abs(py),abs(nx)+abs(ny);local r=.22
+  local ax,ay=v[1]-px/pl*r,v[2]-py/pl*r
+  local bx,by=v[1]+nx/nl*r,v[2]+ny/nl*r
+  for j=0,4 do
+   local t=j/4;local u=1-t
+   poly[#poly+1]=u*u*ax+2*u*t*v[1]+t*t*bx
+   poly[#poly+1]=u*u*ay+2*u*t*v[2]+t*t*by
+  end
+ end
+ poly[#poly+1]=poly[1];poly[#poly+1]=poly[2];WALLS[#WALLS+1]=poly
+end
+local function title(gc)
+ text(gc,'PAC-MAN',28,17,24,255,225,0);pacDraw(gc,44,78,4,true,14)
+ for i=1,4 do ghostDraw(gc,{id=i,dir=4,state='roam',blue=false},85+(i-1)*42,78,2) end
+ text(gc,'Enter  Start',30,106,12);text(gc,'Arrows  Steer',30,128,11)
+ text(gc,'P  Pause     Esc  Title',30,149,11)
+ text(gc,'Eat dots. Blue ghosts can be eaten.',30,179,9,175,185,220)
+end
+function on.paint(gc)
+ local started=now();local w,h=platform.window:width(),platform.window:height()
+ color(gc,0,0,0);gc:fillRect(0,0,w,h)
+ if game.state=='title' then title(gc)
+ else
+  local t=min(6,floor((h-20)/31));local ox,oy=8,10
+  local function xy(x,y) return ox+(x+.5)*t,oy+(y+.5)*t end
+  color(gc,25,45,190)
+  if game.state=='clear' and floor(game.delay*5)%2==0 then color(gc,210,220,255) end
+  for _,e in ipairs(WALLS) do
+   local poly={};for i,v in ipairs(e) do poly[i]=(i%2==1 and ox or oy)+v*t end
+   gc:drawPolyLine(poly)
+  end
+  color(gc,255,155,190);gc:drawLine(ox+13*t,oy+12*t,ox+15*t,oy+12*t)
+  color(gc,255,195,165)
+  for key,c in pairs(game.dots) do
+   local px,py=xy(key%28,floor(key/28))
+   if c=='.' then gc:fillRect(px-.5,py-.5,2,2) elseif P.powerVisible(game.clock) then gc:fillArc(px-3,py-3,6,6,0,360) end
+  end
+  if game.fruitTime>0 then local x,y=xy(13.5,17);fruitDraw(gc,x,y,game.level) end
+  if game.state~='dying' and game.state~='over' then
+   for _,g in ipairs(game.ghosts) do local x,y=xy(g.x,g.y);ghostDraw(gc,g,x,y,1) end
+  end
+  if game.state~='over' then local x,y=xy(game.pac.x,game.pac.y);pacDraw(gc,x,y,game.pac.dir,floor(game.clock*10)%2==0,4.5,game.state=='dying') end
+  if game.popupTime>0 then
+   local x,y=xy(game.popupX,game.popupY);gc:setFont('sansserif','r',7)
+   x,y=P.popupPosition(x,y,gc:getStringWidth(game.popup),gc:getStringHeight(game.popup),ox,oy,t)
+   color(gc,50,240,230);gc:drawString(game.popup,x,y,'top')
+  end
+  local hx=190
+  text(gc,'SCORE',hx,12,9,150,170,210);text(gc,tostring(game.score),hx,27,14)
+  text(gc,'HIGH',hx,54,9,150,170,210);text(gc,tostring(game.high),hx,69,12)
+  text(gc,'LEVEL '..game.level,hx,96,10,255,225,0);text(gc,'LIVES',hx,116,9,150,170,210)
+  for i=1,min(5,max(0,game.lives-1)) do pacDraw(gc,hx+7+(i-1)*15,139,4,true,5) end
+  local msg=game.state=='over' and 'GAME OVER' or (game.state=='dying' and 'LIFE LOST' or (game.state=='ready' and 'READY!' or (game.paused and 'PAUSED' or '')))
+  if msg~='' then text(gc,msg,hx,154,10,255,225,0) end
+  if game.state=='over' then text(gc,'Enter  Restart',hx,174,9) else text(gc,'P pause / Esc title',hx,176,8,160,175,210) end
+  if walk then text(gc,'WALK FIXTURE',hx,193,7,210,160,100) end
+ end
+ stats.paint=now()-started
+ if debugOn then
+  local values={};for i,v in ipairs(stats.samples) do values[i]=v end;table.sort(values)
+  local med=values[max(1,floor((#values+1)/2))] or 0;local p95=values[max(1,math.ceil(#values*.95))] or 0;local worst=values[#values] or 0
+  color(gc,0,0,0);gc:fillRect(180,145,w-180,h-145)
+  text(gc,w..'x'..h..'  n='..#values,182,146,8,80,240,120)
+  text(gc,'ms '..floor(stats.dt)..' med '..med,182,159,8,80,240,120)
+  text(gc,'p95 '..p95..' max '..worst,182,172,8,80,240,120)
+  text(gc,'paint '..stats.paint..' work '..stats.work,182,185,8,80,240,120)
+ end
+end
+function on.timer()
+ local t=now();local dt=stats.last and t-stats.last or 33;stats.last=t;if dt<0 then dt=33 end
+ if not game.paused then stats.dt=dt end
+ local active=game.state~='title' and game.state~='over' and not game.paused
+ if active then
+  stats.samples[#stats.samples+1]=dt;if #stats.samples>120 then table.remove(stats.samples,1) end;P.advance(game,dt/1000)
+ end
+ stats.work=now()-t
+ if active then invalidate()
+ elseif game.state=='title' and titleRefresh>0 then titleRefresh=titleRefresh-1;invalidate() end
+end
+function on.enterKey()
+ if game.state=='title' or game.state=='over' then game=P.new(game.high);stats.samples={};stats.last=now();walk=false;typed=''
+ elseif game.paused then game.paused=false end
+ invalidate()
+end
+function on.escapeKey() game.state='title';game.paused=false;walk=false;typed='';invalidate() end
+function on.arrowKey(key)
+ local keys={up=1,left=2,down=3,right=4};if keys[key] then game.pac.want=keys[key] end
+end
+function on.charIn(ch)
+ ch=ch:lower()
+ if ch=='d' then debugOn=not debugOn
+ elseif ch=='p' and game.state~='title' and game.state~='over' then game.paused=not game.paused
+ elseif walk and tonumber(ch) and tonumber(ch)>=0 and tonumber(ch)<=9 then P.fixture(game,tonumber(ch))
+ elseif game.state=='title' then typed=(typed..ch):sub(-4);if typed=='walk' then game=P.new(game.high);game.state='play';walk=true end end
+ invalidate()
+end
+function on.resize() titleRefresh=4;invalidate() end
+if platform and timer then timer.start(.033) end
+]]></sc:script></wdgt></card></prob>
