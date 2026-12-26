@@ -1207,18 +1207,23 @@ end
 function kit.install(on)
   -- A key goes in whole or not at all (see kit.app above).
   function on.charIn(ch)
+    ch = tostring(ch):lower()
+  
     edit(function(f)
       local ok = f.accept or ACCEPT[f.kind] or ACCEPT.text
       local cs = kit.chars((ch:gsub(NEG, "-")))
+  
       for _, c in ipairs(cs) do
         if not ok(c) then
           ui.notice = f.reject or REJECT[f.kind] or REJECT.text
           return false
         end
       end
+  
       if #cs == 0 then return false end
-      if f.select then f.chars, f.cur, f.select = {}, 0, nil end  -- a new entry
+      if f.select then f.chars, f.cur, f.select = {}, 0, nil end
       if #f.chars + #cs > f.max then return false end
+  
       for _, c in ipairs(cs) do
         table.insert(f.chars, f.cur + 1, c)
         f.cur = f.cur + 1
@@ -2013,12 +2018,33 @@ function on.arrowKey(key)
  local keys={up=1,left=2,down=3,right=4};if keys[key] then game.pac.want=keys[key] end
 end
 function on.charIn(ch)
- ch=ch:lower()
- if ch=='d' then debugOn=not debugOn
- elseif ch=='p' and game.state~='title' and game.state~='over' then game.paused=not game.paused
- elseif walk and tonumber(ch) and tonumber(ch)>=0 and tonumber(ch)<=9 then P.fixture(game,tonumber(ch))
- elseif game.state=='title' then typed=(typed..ch):sub(-4);if typed=='walk' then game=P.new(game.high);game.state='play';walk=true end end
- invalidate()
+  ch = tostring(ch):lower()
+
+  local keys = {
+    ["8"] = 1, -- up
+    ["4"] = 2, -- left
+    ["2"] = 3, -- down
+    ["6"] = 4  -- right
+  }
+
+  if keys[ch] and not walk then
+    game.pac.want = keys[ch]
+  elseif ch == "d" then
+    debugOn = not debugOn
+  elseif ch == "p" and game.state ~= "title" and game.state ~= "over" then
+    game.paused = not game.paused
+  elseif walk and tonumber(ch) and tonumber(ch) >= 0 and tonumber(ch) <= 9 then
+    P.fixture(game, tonumber(ch))
+  elseif game.state == "title" then
+    typed = (typed .. ch):sub(-4)
+    if typed == "walk" then
+      game = P.new(game.high)
+      game.state = "play"
+      walk = true
+    end
+  end
+
+  invalidate()
 end
 function on.resize() titleRefresh=4;invalidate() end
 if platform and timer then timer.start(.033) end
